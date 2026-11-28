@@ -4,7 +4,6 @@ use crate::{Config, MultisigError, Proposal};
 
 #[derive(Accounts)]
 pub struct Cancel<'info> {
-    #[account(mut)]
     pub caller: Signer<'info>,
     #[account(seeds = [b"config"], bump = config.bump)]
     pub config: Account<'info, Config>,
@@ -15,7 +14,6 @@ pub struct Cancel<'info> {
         close = proposer,
     )]
     pub proposal: Account<'info, Proposal>,
-    /// CHECK: Proposer receives the returned rent lamports.
     #[account(mut, address = proposal.proposer)]
     pub proposer: SystemAccount<'info>,
 }
@@ -32,7 +30,7 @@ pub fn cancel(ctx: Context<Cancel>) -> Result<()> {
 
     require!(
         is_proposer || is_member || is_expired,
-        MultisigError::NotAMember
+        MultisigError::CannotCancel
     );
 
     Ok(())
