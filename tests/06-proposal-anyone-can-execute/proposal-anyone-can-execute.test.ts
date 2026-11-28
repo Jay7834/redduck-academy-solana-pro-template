@@ -1,11 +1,18 @@
 import { assert } from "chai";
-import { Keypair, SystemProgram, Transaction } from "@solana/web3.js";
+import {
+  Keypair,
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  TransactionInstruction,
+} from "@solana/web3.js";
 
 import {
   getTime,
   numToHex,
   oneToken,
   processTransaction,
+  sendIxs,
   timeTravel,
   tokenBalance,
 } from "../helpers";
@@ -67,6 +74,14 @@ const createVerifiedStranger = async (env: MultisigFixture): Promise<Keypair> =>
   return stranger;
 };
 
+const getLamports = async (
+  env: MultisigFixture,
+  address: PublicKey,
+): Promise<bigint> => {
+  const acc = await env.context.banksClient.getAccount(address);
+  return BigInt(acc?.lamports ?? 0);
+};
+
 describe("06-proposal-anyone-can-execute", () => {
   let env: MultisigFixture;
 
@@ -84,7 +99,7 @@ describe("06-proposal-anyone-can-execute", () => {
     await approve(env, 1, bob);
 
     const before = await tokenBalance(env.context, bobTokens);
-    await execute(env, 1, admin, transfer);
+    await execute(env, 1, env.stranger, transfer);
     const after = await tokenBalance(env.context, bobTokens);
 
     assert.equal((after - before).toString(), oneToken().muln(50).toString());
@@ -92,7 +107,7 @@ describe("06-proposal-anyone-can-execute", () => {
     assert.isTrue(proposal.executed);
   });
 
-  it("shows a freshly created stranger (definitely not a member) executing an approved proposal", async () => {
+  it("shows a freshly created stranger (definitely not a member) executing an approved proposal with no admin or member key", async () => {
     const [admin, bob] = env.members;
     const bobTokens = env.memberTokens(bob.publicKey);
     const transfer = treasuryTransfer(env, bobTokens, oneToken().muln(30));
@@ -101,39 +116,24 @@ describe("06-proposal-anyone-can-execute", () => {
     await approve(env, 2, admin);
     await approve(env, 2, bob);
 
-    // 1. Freshly create a stranger keypair right inside the test
-    const stranger = Keypair.generate();
+    // 1. Freshly create a stranger keypair and verify it is not a member or admin
+    const stranger = await createVerifiedStranger(env);
 
-    // 2. Explicitly demonstrate that the stranger is not a member and not the admin
-    const config = await env.program.account.config.fetch(env.config);
-    const memberKeys = config.members.slice(0, config.memberCount);
-    for (const member of memberKeys) {
-      assert.isFalse(
-        member.equals(stranger.publicKey),
-        "Stranger must definitely not be a member of the multisig",
-      );
-    }
-    assert.isFalse(
-      config.admin.equals(stranger.publicKey),
-      "Stranger must definitely not be the multisig admin",
-    );
-
-    // 3. Fund stranger with SOL for transaction fees
-    await processTransaction(
-      env.context,
-      new Transaction().add(
-        SystemProgram.transfer({
-          fromPubkey: env.payer.publicKey,
-          toPubkey: stranger.publicKey,
-          lamports: 1_000_000_000,
-        }),
-      ),
-      [env.payer],
-    );
-
-    // 4. Stranger executes the approved proposal
+    // 2. Build and send execute signed ONLY by the stranger (no admin, no member key)
     const before = await tokenBalance(env.context, bobTokens);
-    await execute(env, 2, stranger, transfer);
+    const ix = await env.program.methods
+      .execute()
+      .accountsPartial({ proposal: env.proposal(2) })
+      .remainingAccounts([
+        ...transfer.keys.map((k) => ({
+          pubkey: k.pubkey,
+          isSigner: false,
+          isWritable: k.isWritable,
+        })),
+        { pubkey: transfer.programId, isSigner: false, isWritable: false },
+      ])
+      .instruction();
+    await sendIxs(env.context, [stranger], ix);
     const after = await tokenBalance(env.context, bobTokens);
 
     assert.equal((after - before).toString(), oneToken().muln(30).toString());
@@ -146,12 +146,18 @@ describe("06-proposal-anyone-can-execute", () => {
     const bobTokens = env.memberTokens(bob.publicKey);
     const transfer = treasuryTransfer(env, bobTokens, oneToken().muln(20));
 
-    // Threshold is 2, but only 1 approval
-    await createProposal(env, 3, bob, transfer);
-    await approve(env, 3, bob);
-
     const stranger = await createVerifiedStranger(env);
 
+    // Threshold is 2: 0 approvals must fail
+    await createProposal(env, 3, bob, transfer);
+    await expectMultisigError(
+      execute(env, 3, stranger, transfer),
+      "NotApproved",
+      6004,
+    );
+
+    // 1 approval (< threshold 2) must still fail
+    await approve(env, 3, bob);
     await expectMultisigError(
       execute(env, 3, stranger, transfer),
       "NotApproved",
@@ -171,17 +177,25 @@ describe("06-proposal-anyone-can-execute", () => {
     const stranger = await createVerifiedStranger(env);
 
     // First execution succeeds
+    const before = await tokenBalance(env.context, bobTokens);
     await execute(env, 4, stranger, transfer);
+    const afterFirst = await tokenBalance(env.context, bobTokens);
+    assert.equal(
+      (afterFirst - before).toString(),
+      oneToken().muln(10).toString(),
+    );
 
-    // Second execution must be refused
+    // Second execution must be refused and leave balances unchanged
     await expectMultisigError(
       execute(env, 4, stranger, transfer),
       "AlreadyExecuted",
       6005,
     );
+    const afterSecond = await tokenBalance(env.context, bobTokens);
+    assert.equal(afterSecond.toString(), afterFirst.toString());
   });
 
-  it("refuses execute with a changed account list or program", async () => {
+  it("refuses execute with a changed account list, writability, signers, order, or program", async () => {
     const [admin, bob] = env.members;
     const bobTokens = env.memberTokens(bob.publicKey);
     const transfer = treasuryTransfer(env, bobTokens, oneToken().muln(15));
@@ -215,7 +229,20 @@ describe("06-proposal-anyone-can-execute", () => {
       6006,
     );
 
-    // Case C: Tamper with target program (e.g. SystemProgram instead of TokenProgram)
+    // Case C: Wrong account order (swap source and destination)
+    const reorderedAccounts = [
+      { pubkey: transfer.keys[1].pubkey, isSigner: false, isWritable: transfer.keys[1].isWritable },
+      { pubkey: transfer.keys[0].pubkey, isSigner: false, isWritable: transfer.keys[0].isWritable },
+      { pubkey: transfer.keys[2].pubkey, isSigner: false, isWritable: false },
+      { pubkey: transfer.programId, isSigner: false, isWritable: false },
+    ];
+    await expectMultisigError(
+      execute(env, 5, stranger, transfer, reorderedAccounts),
+      "AccountMismatch",
+      6006,
+    );
+
+    // Case D: Tamper with target program (e.g. SystemProgram instead of TokenProgram)
     const tamperedProgram = [
       ...transfer.keys.map((k) => ({
         pubkey: k.pubkey,
@@ -230,7 +257,7 @@ describe("06-proposal-anyone-can-execute", () => {
       6006,
     );
 
-    // Case D: Wrong account count (missing program account)
+    // Case E: Wrong account count (missing program account)
     const missingProgram = transfer.keys.map((k) => ({
       pubkey: k.pubkey,
       isSigner: false,
@@ -241,27 +268,118 @@ describe("06-proposal-anyone-can-execute", () => {
       "AccountMismatch",
       6006,
     );
+
+    // Case F: Executor passes a non-vault signer in remaining accounts
+    const nonVaultSignerTx = SystemProgram.transfer({
+      fromPubkey: env.vault,
+      toPubkey: stranger.publicKey,
+      lamports: 1000,
+    });
+    // Store stranger as non-signer, then pass stranger with isSigner: true at execute time
+    const storedNonSignerProposal = new TransactionInstruction({
+      programId: nonVaultSignerTx.programId,
+      keys: [
+        { pubkey: env.vault, isSigner: true, isWritable: true },
+        { pubkey: stranger.publicKey, isSigner: false, isWritable: true },
+      ],
+      data: nonVaultSignerTx.data,
+    });
+    await createProposal(env, 10, bob, storedNonSignerProposal);
+    await approve(env, 10, admin);
+    await approve(env, 10, bob);
+
+    const smuggledSignerAccounts = [
+      { pubkey: env.vault, isSigner: false, isWritable: true },
+      { pubkey: stranger.publicKey, isSigner: true, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ];
+    await expectMultisigError(
+      execute(env, 10, stranger, storedNonSignerProposal, smuggledSignerAccounts),
+      "AccountMismatch",
+      6006,
+    );
+
+    // Case G: Stored meta marks a non-vault account as signer
+    const badSignerMetaProposal = new TransactionInstruction({
+      programId: nonVaultSignerTx.programId,
+      keys: [
+        { pubkey: env.vault, isSigner: true, isWritable: true },
+        { pubkey: bob.publicKey, isSigner: true, isWritable: false },
+      ],
+      data: nonVaultSignerTx.data,
+    });
+    await createProposal(env, 11, bob, badSignerMetaProposal);
+    await approve(env, 11, admin);
+    await approve(env, 11, bob);
+
+    await expectMultisigError(
+      execute(env, 11, stranger, badSignerMetaProposal),
+      "AccountMismatch",
+      6006,
+    );
   });
 
-  it("allows proposer or member to cancel, and anyone to close after expiry", async () => {
+  it("refuses execute of an approved proposal once it has expired", async () => {
+    const [admin, bob] = env.members;
+    const bobTokens = env.memberTokens(bob.publicKey);
+    const transfer = treasuryTransfer(env, bobTokens, oneToken().muln(10));
+
+    await createProposal(env, 12, bob, transfer, 3600);
+    await approve(env, 12, admin);
+    await approve(env, 12, bob);
+
+    const now = await getTime(env.context);
+    await timeTravel(env.context, now + BigInt(3601));
+
+    const stranger = await createVerifiedStranger(env);
+    await expectMultisigError(
+      execute(env, 12, stranger, transfer),
+      "Expired",
+      6007,
+    );
+  });
+
+  it("allows proposer or member to cancel and recover rent, and anyone to close after expiry", async () => {
     const [admin, bob] = env.members;
     const bobTokens = env.memberTokens(bob.publicKey);
     const transfer = treasuryTransfer(env, bobTokens, oneToken().muln(5));
 
-    // 1. Proposer cancels an unexecuted proposal
+    // 1. Proposer cancels an unexecuted proposal and recovers its rent
     await createProposal(env, 6, bob, transfer);
+    const prop6Rent = await getLamports(env, env.proposal(6));
+    const bobBefore6 = await getLamports(env, bob.publicKey);
     await cancel(env, 6, bob);
+    const bobAfter6 = await getLamports(env, bob.publicKey);
+
     assert.isNull(
       await env.program.account.proposal.fetchNullable(env.proposal(6)),
       "Proposal account must be closed after cancel",
     );
+    // bob paid the cancel tx fee (5000 lamports), so net gain is prop6Rent - fee
+    assert.isTrue(
+      bobAfter6 > bobBefore6,
+      "Proposer must recover proposal rent on cancel",
+    );
+    assert.isTrue(
+      bobBefore6 + prop6Rent - bobAfter6 <= BigInt(100_000),
+      "Proposer should receive the full proposal rent minus tx fee",
+    );
 
-    // 2. Another member cancels an unexecuted proposal
+    // 2. Another member cancels bob's unexecuted proposal; rent returns to proposer (bob)
     await createProposal(env, 7, bob, transfer);
+    const prop7Rent = await getLamports(env, env.proposal(7));
+    const bobBefore7 = await getLamports(env, bob.publicKey);
     await cancel(env, 7, admin);
+    const bobAfter7 = await getLamports(env, bob.publicKey);
+
     assert.isNull(
       await env.program.account.proposal.fetchNullable(env.proposal(7)),
       "Proposal account must be closed after member cancel",
+    );
+    assert.equal(
+      (bobAfter7 - bobBefore7).toString(),
+      prop7Rent.toString(),
+      "Proposer must receive exact rent lamports when another member cancels",
     );
 
     // 3. Stranger CANNOT cancel an active proposal before expiry
@@ -269,21 +387,38 @@ describe("06-proposal-anyone-can-execute", () => {
     await createProposal(env, 8, bob, transfer, 3600);
     await expectMultisigError(
       cancel(env, 8, stranger),
-      "NotAMember",
-      6001,
+      "CannotCancel",
+      6008,
     );
 
-    // 4. Stranger CAN close an expired proposal after expires_at
+    // 4. Stranger CAN close an expired proposal after expires_at; rent returns to proposer and treasury is untouched
+    const prop8Rent = await getLamports(env, env.proposal(8));
+    const bobBefore8 = await getLamports(env, bob.publicKey);
+    const treasuryBefore8 = await tokenBalance(env.context, env.treasury);
+
     const now = await getTime(env.context);
     await timeTravel(env.context, now + BigInt(7200));
 
     await cancel(env, 8, stranger);
+    const bobAfter8 = await getLamports(env, bob.publicKey);
+    const treasuryAfter8 = await tokenBalance(env.context, env.treasury);
+
     assert.isNull(
       await env.program.account.proposal.fetchNullable(env.proposal(8)),
       "Expired proposal account must be closed by stranger",
     );
+    assert.equal(
+      (bobAfter8 - bobBefore8).toString(),
+      prop8Rent.toString(),
+      "Proposer must receive exact rent lamports when stranger closes expired proposal",
+    );
+    assert.equal(
+      treasuryAfter8.toString(),
+      treasuryBefore8.toString(),
+      "Treasury funds must remain untouched when an unexecuted proposal expires",
+    );
 
-    // 5. Cannot cancel an already executed proposal
+    // 5. Cannot cancel an already executed proposal (neither before nor after expiry)
     await createProposal(env, 9, bob, transfer, 3600);
     await approve(env, 9, admin);
     await approve(env, 9, bob);
@@ -291,6 +426,14 @@ describe("06-proposal-anyone-can-execute", () => {
 
     await expectMultisigError(
       cancel(env, 9, bob),
+      "AlreadyExecuted",
+      6005,
+    );
+
+    const afterExecNow = await getTime(env.context);
+    await timeTravel(env.context, afterExecNow + BigInt(7200));
+    await expectMultisigError(
+      cancel(env, 9, stranger),
       "AlreadyExecuted",
       6005,
     );

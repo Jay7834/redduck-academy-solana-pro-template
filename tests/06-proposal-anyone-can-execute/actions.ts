@@ -81,7 +81,7 @@ export const execute = async (
   ];
   const ix = await env.program.methods
     .execute()
-    .accountsPartial({ admin: executor.publicKey, proposal: env.proposal(id) })
+    .accountsPartial({ proposal: env.proposal(id) })
     .remainingAccounts(accounts)
     .instruction();
   await sendIxs(env.context, [executor], ix);
